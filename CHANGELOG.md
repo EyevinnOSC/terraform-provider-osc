@@ -1,3 +1,8 @@
+## Unreleased
+
+FEATURES:
+- New resource and data source `osc_oidc_trust` (ADR-0075 T5) manage an OIDC trust: identities from an OIDC issuer, for a given subject, may exchange their identity token for a short-lived fine-grained token with the trust's policy, so CI needs no stored secret. `name`, `description`, `status` and `policy` change in place (the policy through the policy endpoint, guarded by `policy_version`); `issuer`, `audience`, `subject`, `claim_checks` and `max_ttl_seconds` are immutable on the platform and replace the trust. `description` is required because the platform requires it. The data source reads a trust by `id` or `name`.
+
 ## 1.7.0 (2026-11-27)
 
 BREAKING CHANGES:
