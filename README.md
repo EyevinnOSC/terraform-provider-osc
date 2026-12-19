@@ -1,6 +1,6 @@
 # OSC Terraform Provider
 
-Terraform provider for [Eyevinn Open Source Cloud](https://www.osaas.io) (OSC).
+Terraform provider for [Eyevinn Open Source Cloud](https://www.liivo.ai/) (OSC).
 
 ## Documentation
 Documentation is available on the [OSC Terraform Registry](https://registry.terraform.io/providers/EyevinnOSC/osc/latest). The provider overview page there is a complete, step by step guide to writing a configuration, including how to find service ids and parameter schemas. It is generated from `templates/index.md.tmpl`; edit the template and run `make generate`, never `docs/` directly.
