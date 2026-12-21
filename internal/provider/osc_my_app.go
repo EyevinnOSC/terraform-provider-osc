@@ -289,7 +289,7 @@ func (r *MyAppResource) refresh(app *myApp, model *MyAppResourceModel) diag.Diag
 	}
 	// Unlike a token, the connection is readable, so a change made elsewhere shows as drift.
 	if app.GitHubConnection != "" || !model.GitHubConnection.IsNull() {
-		model.GitHubConnection = types.StringValue(app.GitHubConnection)
+		model.GitHubConnection = types.StringValue(string(app.GitHubConnection))
 	}
 	model.HighAvailability = types.BoolValue(app.HAEnabled)
 	model.URL = types.StringValue(app.URL)

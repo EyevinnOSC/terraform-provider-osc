@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -40,6 +41,32 @@ func deployDo(ctx *osaasclient.Context, method, rawURL string, body, out interfa
 
 // ------------------------------------------------------------------- My Apps
 
+// gitHubConnectionRef is the name of the GitHub connection a My App clones
+// through. The platform takes the name as a string in requests and answers
+// with an object, {"name": "..."}; null or absent means none. A bare string
+// is read as well.
+type gitHubConnectionRef string
+
+func (g *gitHubConnectionRef) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*g = ""
+		return nil
+	}
+	var name string
+	if err := json.Unmarshal(data, &name); err == nil {
+		*g = gitHubConnectionRef(name)
+		return nil
+	}
+	var obj struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return fmt.Errorf("githubConnection: %w", err)
+	}
+	*g = gitHubConnectionRef(obj.Name)
+	return nil
+}
+
 type myApp struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
@@ -58,7 +85,7 @@ type myApp struct {
 	TenantID       string `json:"tenantId"`
 	AnalyticsBound string `json:"analyticsService"`
 	// GitHubConnection is the GitHub connection the app clones through, if any.
-	GitHubConnection string `json:"githubConnection"`
+	GitHubConnection gitHubConnectionRef `json:"githubConnection"`
 }
 
 // sourceURL is the repository URL without the "#ref" fragment the API appends.

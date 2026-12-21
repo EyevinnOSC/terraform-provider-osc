@@ -92,6 +92,23 @@ func TestGitTokenBody(t *testing.T) {
 	}
 }
 
+func TestMyAppGitHubConnectionAsTheAPIAnswers(t *testing.T) {
+	for _, c := range []struct{ body, want string }{
+		{`{"id":"a","githubConnection":{"name":"eyevinn"}}`, "eyevinn"},
+		{`{"id":"a","githubConnection":"eyevinn"}`, "eyevinn"},
+		{`{"id":"a","githubConnection":null}`, ""},
+		{`{"id":"a"}`, ""},
+	} {
+		var app myApp
+		if err := json.Unmarshal([]byte(c.body), &app); err != nil {
+			t.Fatalf("%s: %v", c.body, err)
+		}
+		if string(app.GitHubConnection) != c.want {
+			t.Errorf("%s: got %q, want %q", c.body, app.GitHubConnection, c.want)
+		}
+	}
+}
+
 func TestRefreshMyAppGitHubConnection(t *testing.T) {
 	r := &MyAppResource{}
 	// A connection set on the platform is read into an unset model, so it shows as drift.
