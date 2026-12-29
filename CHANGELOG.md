@@ -1,7 +1,23 @@
-## Unreleased
+## 1.10.0 (2026-12-29)
+
+SECURITY:
+- `osc_secret` reported success when OSC refused to store or delete a secret (for example 401, 403 or 500), in every version up to and including 1.9.0. A rotation could leave the old value in use, and a `terraform destroy`, a service removed from `service_ids` or a changed `secret_name` could leave the secret stored. Both now fail the apply.
+- With `create_before_destroy`, set on the resource or inherited from a dependent one, replacing an `osc_secret` under the same name (for example after changing `secret_value` or `service_ids`) deleted the secret it had just written. The apply reported success. If you use it, check that your secrets exist.
+- Upgrading does not remove secrets that are already left behind. For each service you have used with `osc_secret`, list the names with `GET https://deploy.svc.prod.osaas.io/mysecrets/{serviceId}` (header `x-pat-jwt: Bearer <personal access token>`; values are masked), compare them with the secrets you still use, and delete the rest with `DELETE https://deploy.svc.prod.osaas.io/mysecrets/{serviceId}/{secretName}`, sent without a `Content-Type` header. The list also holds secrets created elsewhere, including those `osc_instance` creates for sensitive parameters, so delete only names you know are stale. Rotate any value you believed had been replaced or removed, if it may have been exposed.
+
+BEHAVIOUR CHANGES:
+- `osc_secret`: a change of `secret_value` or `service_ids` updates the secret in place instead of replacing it. A change of `secret_name` still replaces it.
+- `osc_secret` checks on refresh that each service still has a secret of that name, and plans to write it again where it is missing. A changed value is not detected. A token without permission to list secrets gets a warning instead; any other failure to list them fails the plan. Where only some services lack it, writing it again is an update and triggers `replace_triggered_by` on an instance that follows the secret. Where all of them lack it, it is a create and does not.
+- Destroying an `osc_secret` now needs permission to delete secrets.
+
+## 1.9.0 (2026-12-21)
 
 FEATURES:
 - `osc_my_app.github_connection` clones the repository through a GitHub connection, the OSC GitHub App installed on the account or organisation, instead of `git_token` or `git_credential`. The platform mints a short-lived token for each clone, so no token passes through Terraform or needs rotating. It is set at creation, changed in place (`PATCH /myapps/{id}/git-token` with `gitToken: null`), read back on refresh so a change made elsewhere shows as drift, and imported. It conflicts with `git_token` and `git_credential`.
+
+## 1.8.0 (2026-12-12)
+
+FEATURES:
 - New resource and data source `osc_oidc_trust` (ADR-0075 T5) manage an OIDC trust: identities from an OIDC issuer, for a given subject, may exchange their identity token for a short-lived fine-grained token with the trust's policy, so CI needs no stored secret. `name`, `description`, `status` and `policy` change in place (the policy through the policy endpoint, guarded by `policy_version`); `issuer`, `audience`, `subject`, `claim_checks` and `max_ttl_seconds` are immutable on the platform and replace the trust. `description` is required because the platform requires it. The data source reads a trust by `id` or `name`.
 
 ## 1.7.0 (2026-11-27)
