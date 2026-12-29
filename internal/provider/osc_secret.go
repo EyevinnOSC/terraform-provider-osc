@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -204,29 +205,29 @@ func (r *SecretResource) Read(ctx context.Context, req resource.ReadRequest, res
 	name := state.SecretName.ValueString()
 	present := []types.String{}
 	for _, serviceID := range state.ServiceIds {
-		var secrets []struct {
-			SecretName string `json:"secretName"`
-		}
-		err := deployDo(r.osaasContext, http.MethodGet, deployURL(r.osaasContext, "/mysecrets/%s", serviceID.ValueString()), nil, &secrets)
-		var ae *apiError
+		var refused error
+		names, _, err := readConfirmed(func() ([]string, bool, error) {
+			names, err := listSecretNames(r.osaasContext, serviceID.ValueString())
+			// A refusal does not change on asking again, so it ends the attempts.
+			if isForbidden(err) {
+				refused = err
+				return nil, true, nil
+			}
+			return names, err == nil, err
+		})
 		switch {
-		case errors.As(err, &ae) && ae.StatusCode == http.StatusForbidden:
+		case refused != nil:
 			// A token may be allowed to write secrets without being allowed to list them.
 			resp.Diagnostics.AddWarning("Secret not checked",
 				fmt.Sprintf("Could not list the secrets of service %q, so it is not known whether %q is still there: %s",
-					serviceID.ValueString(), name, err))
+					serviceID.ValueString(), name, refused))
 			present = append(present, serviceID)
 		case err != nil:
 			resp.Diagnostics.AddError("Error reading secret",
 				fmt.Sprintf("Could not list the secrets of service %q: %s", serviceID.ValueString(), err))
 			return
-		default:
-			for _, s := range secrets {
-				if s.SecretName == name {
-					present = append(present, serviceID)
-					break
-				}
-			}
+		case slices.Contains(names, name):
+			present = append(present, serviceID)
 		}
 	}
 
@@ -236,6 +237,26 @@ func (r *SecretResource) Read(ctx context.Context, req resource.ReadRequest, res
 	}
 	state.ServiceIds = present
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// listSecretNames returns the names of the service's secrets.
+func listSecretNames(ctx *osaasclient.Context, serviceID string) ([]string, error) {
+	var secrets []struct {
+		SecretName string `json:"secretName"`
+	}
+	if err := deployDo(ctx, http.MethodGet, deployURL(ctx, "/mysecrets/%s", serviceID), nil, &secrets); err != nil {
+		return nil, err
+	}
+	names := make([]string, len(secrets))
+	for i, s := range secrets {
+		names[i] = s.SecretName
+	}
+	return names, nil
+}
+
+func isForbidden(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.StatusCode == http.StatusForbidden
 }
 
 // Update writes the secret to the planned services and then deletes it from the services
@@ -248,6 +269,15 @@ func (r *SecretResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
+	// Only reached with lifecycle ignore_changes on the value after a failed write left the
+	// state without one. There is then no value to write.
+	if plan.SecretValue.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("secret_value"), "Secret value unknown after a failed update",
+			"An earlier apply could not store the secret everywhere, so the state holds no value. "+
+				"Remove secret_value from ignore_changes and apply once with the value to store.")
+		return
+	}
+
 	name := plan.SecretName.ValueString()
 	planned := plan.ServiceIds
 
@@ -255,9 +285,11 @@ func (r *SecretResource) Update(ctx context.Context, req resource.UpdateRequest,
 	for _, serviceID := range planned {
 		if err := writeSecret(r.osaasContext, serviceID.ValueString(), name, plan.SecretValue.ValueString()); err != nil {
 			addWriteError(&resp.Diagnostics, serviceID.ValueString(), name, err)
-			// Which value each service holds is not known now. Without one in the state,
-			// the next apply writes it again whatever the configuration then says.
-			state.SecretValue = types.StringNull()
+			// With a new value, which one each service holds is not known now. Without one
+			// in the state, the next apply writes it again whatever the configuration says.
+			if !plan.SecretValue.Equal(state.SecretValue) {
+				state.SecretValue = types.StringNull()
+			}
 			state.ServiceIds = append(state.ServiceIds, missingFrom(written, state.ServiceIds)...)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 			return
@@ -296,7 +328,16 @@ func (r *SecretResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 
 	// Every service is tried, so that as few as possible keep the secret.
+	var failed []types.String
 	for _, serviceID := range state.ServiceIds {
-		removeSecret(r.osaasContext, serviceID.ValueString(), state.SecretName.ValueString(), &resp.Diagnostics)
+		if !removeSecret(r.osaasContext, serviceID.ValueString(), state.SecretName.ValueString(), &resp.Diagnostics) {
+			failed = append(failed, serviceID)
+		}
+	}
+	// Keep only the services that may still have the secret: a later delete of this object,
+	// as one left over from create_before_destroy, must not reach the others again.
+	if len(failed) > 0 {
+		state.ServiceIds = failed
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	}
 }

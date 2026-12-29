@@ -7,7 +7,7 @@ SECURITY:
 
 BEHAVIOUR CHANGES:
 - `osc_secret`: a change of `secret_value` or `service_ids` updates the secret in place instead of replacing it. A change of `secret_name` still replaces it.
-- `osc_secret` checks on refresh that each service still has a secret of that name, and plans to write it again where it is missing. A changed value is not detected. A token without permission to list secrets gets a warning instead.
+- `osc_secret` checks on refresh that each service still has a secret of that name, and plans to write it again where it is missing. A changed value is not detected. A token without permission to list secrets gets a warning instead; any other failure to list them fails the plan. Writing a missing secret again is an update, so it triggers `replace_triggered_by` on an instance that follows the secret.
 - Destroying an `osc_secret` now needs permission to delete secrets.
 
 FEATURES:

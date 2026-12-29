@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -73,6 +74,9 @@ func (s *secretServer) stored() []string {
 
 func secretTest(t *testing.T) (*secretServer, *SecretResource) {
 	t.Helper()
+	interval := readInterval
+	readInterval = time.Millisecond
+	t.Cleanup(func() { readInterval = interval })
 	s := &secretServer{secrets: map[string]string{}, refuse: map[string]int{}}
 	return s, &SecretResource{osaasContext: deployManager(t, s)}
 }
@@ -224,6 +228,9 @@ func TestSecretDestroyRefused(t *testing.T) {
 			t.Errorf("%d: the resource left the state", status)
 		}
 		wantStored(t, s, "a/key=v1") // b was still tried
+		if m := got(t, resp.State); m != nil && ids(m) != "a" {
+			t.Errorf("%d: state = %s, want only the service that refused", status, ids(m))
+		}
 	}
 }
 
@@ -285,6 +292,57 @@ func TestSecretUpdateRefused(t *testing.T) {
 	if m := got(t, resp.State); ids(m) != "b,a" {
 		t.Errorf("state = %s, want the service that still has the secret", ids(m))
 	}
+}
+
+// A write that fails without a change of value must not leave the state without one:
+// with ignore_changes the next apply would then have nothing to write.
+func TestSecretAddServiceRefused(t *testing.T) {
+	s, r := secretTest(t)
+	old := secretModel("v1", "a")
+	create(t, r, old)
+
+	s.refuse["POST b"] = http.StatusInternalServerError
+	resp := update(t, newRun(r), old, secretModel("v1", "a", "b"))
+	m := got(t, resp.State)
+	if !resp.Diagnostics.HasError() || ids(m) != "a" || m.SecretValue.ValueString() != "v1" {
+		t.Errorf("state = %s %s, diagnostics %v", ids(m), m.SecretValue, resp.Diagnostics)
+	}
+}
+
+func TestSecretUpdateWithoutValue(t *testing.T) {
+	s, r := secretTest(t)
+	old := secretModel("v1", "a")
+	create(t, r, old)
+
+	unknown := secretModel("", "a", "b")
+	unknown.SecretValue = types.StringNull()
+	if resp := update(t, newRun(r), unknown, unknown); !resp.Diagnostics.HasError() {
+		t.Error("an update without a value passed")
+	}
+	wantStored(t, s, "a/key=v1")
+}
+
+// A failed delete under create_before_destroy leaves a deposed object, which a later run
+// deletes without writing. It must not reach the secret the replacement holds.
+func TestSecretDeposedAfterRefusedDelete(t *testing.T) {
+	s, r := secretTest(t)
+	old := secretModel("v1", "a", "b")
+	create(t, r, old)
+
+	run := newRun(r)
+	create(t, run, secretModel("v2", "a"))
+	s.refuse["DELETE b"] = http.StatusForbidden
+	resp := destroy(t, run, old)
+	deposed := got(t, resp.State)
+	if !resp.Diagnostics.HasError() || ids(deposed) != "b" {
+		t.Fatalf("deposed = %s, diagnostics %v", ids(deposed), resp.Diagnostics)
+	}
+
+	delete(s.refuse, "DELETE b")
+	if resp := destroy(t, newRun(r), deposed); resp.Diagnostics.HasError() {
+		t.Fatalf("destroy deposed: %v", resp.Diagnostics)
+	}
+	wantStored(t, s, "a/key=v2")
 }
 
 func TestSecretRead(t *testing.T) {
