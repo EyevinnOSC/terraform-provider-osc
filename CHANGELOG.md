@@ -1,4 +1,4 @@
-## Unreleased
+## 1.10.0 (2026-12-29)
 
 SECURITY:
 - `osc_secret` reported success when OSC refused to store or delete a secret (for example 401, 403 or 500), in every version up to and including 1.9.0. A rotation could leave the old value in use, and a `terraform destroy`, a service removed from `service_ids` or a changed `secret_name` could leave the secret stored. Both now fail the apply.
@@ -10,8 +10,14 @@ BEHAVIOUR CHANGES:
 - `osc_secret` checks on refresh that each service still has a secret of that name, and plans to write it again where it is missing. A changed value is not detected. A token without permission to list secrets gets a warning instead; any other failure to list them fails the plan. Writing a missing secret again is an update, so it triggers `replace_triggered_by` on an instance that follows the secret.
 - Destroying an `osc_secret` now needs permission to delete secrets.
 
+## 1.9.0 (2026-12-21)
+
 FEATURES:
 - `osc_my_app.github_connection` clones the repository through a GitHub connection, the OSC GitHub App installed on the account or organisation, instead of `git_token` or `git_credential`. The platform mints a short-lived token for each clone, so no token passes through Terraform or needs rotating. It is set at creation, changed in place (`PATCH /myapps/{id}/git-token` with `gitToken: null`), read back on refresh so a change made elsewhere shows as drift, and imported. It conflicts with `git_token` and `git_credential`.
+
+## 1.8.0 (2026-12-12)
+
+FEATURES:
 - New resource and data source `osc_oidc_trust` (ADR-0075 T5) manage an OIDC trust: identities from an OIDC issuer, for a given subject, may exchange their identity token for a short-lived fine-grained token with the trust's policy, so CI needs no stored secret. `name`, `description`, `status` and `policy` change in place (the policy through the policy endpoint, guarded by `policy_version`); `issuer`, `audience`, `subject`, `claim_checks` and `max_ttl_seconds` are immutable on the platform and replace the trust. `description` is required because the platform requires it. The data source reads a trust by `id` or `name`.
 
 ## 1.7.0 (2026-11-27)
