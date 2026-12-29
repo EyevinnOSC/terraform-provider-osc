@@ -2,11 +2,15 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"slices"
+	"sync"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -68,13 +72,13 @@ func (r *SecretResource) Metadata(_ context.Context, req resource.MetadataReques
 // Schema defines the schema for the resource.
 func (r *SecretResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Create Secrets in one or several Services",
+		Description: "Create Secrets in one or several Services. A change of secret_value or service_ids is made in place; " +
+			"running instances read the new value when they start.",
 		Attributes: map[string]schema.Attribute{
 			"service_ids": schema.ListAttribute{
-				ElementType:   types.StringType,
-				Required:      true,
-				Description:   "Ids of the services the secret is created in. Changing this replaces the secret.",
-				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+				ElementType: types.StringType,
+				Required:    true,
+				Description: "Ids of the services the secret is created in. A service removed from the list has the secret deleted from it.",
 			},
 			"secret_name": schema.StringAttribute{
 				Required:      true,
@@ -82,10 +86,9 @@ func (r *SecretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"secret_value": schema.StringAttribute{
-				Required:      true,
-				Sensitive:     true,
-				Description:   "Secret value. Changing this replaces the secret.",
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Required:    true,
+				Sensitive:   true,
+				Description: "Secret value. A change is written to the services in place. A change made outside Terraform is not detected, since OSC does not return secret values.",
 			},
 			"ref": schema.StringAttribute{
 				Description:   "Reference to the secret, `{{secrets.<name>}}`, to use as a parameter value in an osc_instance of one of the services.",
@@ -96,82 +99,204 @@ func (r *SecretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 	}
 }
 
+// secretKey is one secret in one service, as written by one configured provider.
+type secretKey struct {
+	ctx             *osaasclient.Context
+	serviceID, name string
+}
+
+type secretEntry struct {
+	sync.Mutex
+	written bool
+}
+
+// writtenSecrets records the secrets this provider process has written. Terraform runs a
+// plan or an apply in a process of its own, so the record covers one run.
+//
+// A replacement under create_before_destroy (-replace, taint, replace_triggered_by) writes
+// the new secret under the old name and then deletes the old resource, which would delete
+// the secret just written. The same goes for a resource moved to a new address without a
+// moved block. A delete therefore leaves alone what this run has written.
+var writtenSecrets sync.Map
+
+func lockSecret(ctx *osaasclient.Context, serviceID, name string) *secretEntry {
+	v, _ := writtenSecrets.LoadOrStore(secretKey{ctx, serviceID, name}, &secretEntry{})
+	e := v.(*secretEntry)
+	e.Lock()
+	return e
+}
+
+// writeSecret creates the secret in the service, or replaces its value. It stays on POST:
+// the batch PUT needs a permission that a narrow access token may not have.
+func writeSecret(ctx *osaasclient.Context, serviceID, name, value string) error {
+	e := lockSecret(ctx, serviceID, name)
+	defer e.Unlock()
+	err := deployDo(ctx, http.MethodPost, deployURL(ctx, "/mysecrets/%s", serviceID),
+		map[string]string{"secretName": name, "secretData": value}, nil)
+	if err == nil {
+		e.written = true
+	}
+	return err
+}
+
+// removeSecret deletes the secret from the service, and reports any answer but success as
+// an error: OSC answers success for a secret that is already gone, so a 404 is not that.
+// It reports true, and deletes nothing, if this run has written the secret.
+func removeSecret(ctx *osaasclient.Context, serviceID, name string, diags *diag.Diagnostics) bool {
+	e := lockSecret(ctx, serviceID, name)
+	defer e.Unlock()
+	if e.written {
+		diags.AddWarning("Secret kept",
+			fmt.Sprintf("Secret %q in service %q was not deleted, because this run also wrote it: "+
+				"a replacement or another osc_secret of the same name holds it now.", name, serviceID))
+		return true
+	}
+	if err := deployDo(ctx, http.MethodDelete, deployURL(ctx, "/mysecrets/%s/%s", serviceID, name), nil, nil); err != nil {
+		diags.AddError("Error deleting secret",
+			fmt.Sprintf("Could not delete secret %q from service %q, it is still stored there: %s", name, serviceID, err))
+		return false
+	}
+	return true
+}
+
+func addWriteError(diags *diag.Diagnostics, serviceID, name string, err error) {
+	diags.AddError("Error storing secret",
+		fmt.Sprintf("Could not store secret %q in service %q: %s", name, serviceID, err))
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *SecretResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan SecretResourceModel
-	diags := req.Plan.Get(ctx, &plan)
-	resp.Diagnostics.Append(diags...)
-
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	for _, serviceId := range plan.ServiceIds {
-		err := osaasclient.AddServiceSecret(r.osaasContext, serviceId.ValueString(), plan.SecretName.ValueString(), plan.SecretValue.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError(
-				"Error creating secret",
-				fmt.Sprintf("Could not create secret, unexpected error: %s", err.Error()),
-			)
+	name := plan.SecretName.ValueString()
+	plan.Ref = types.StringValue(secretRef(name))
+
+	var written []types.String
+	for _, serviceID := range plan.ServiceIds {
+		if err := writeSecret(r.osaasContext, serviceID.ValueString(), name, plan.SecretValue.ValueString()); err != nil {
+			addWriteError(&resp.Diagnostics, serviceID.ValueString(), name, err)
+			// Keep track of the services that did get it, so that it can be removed.
+			if len(written) > 0 {
+				plan.ServiceIds = written
+				resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			}
 			return
+		}
+		written = append(written, serviceID)
+	}
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// Read checks that each service still has a secret of this name. OSC lists names only,
+// so a changed value cannot be detected.
+func (r *SecretResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state SecretResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	name := state.SecretName.ValueString()
+	present := []types.String{}
+	for _, serviceID := range state.ServiceIds {
+		var secrets []struct {
+			SecretName string `json:"secretName"`
+		}
+		err := deployDo(r.osaasContext, http.MethodGet, deployURL(r.osaasContext, "/mysecrets/%s", serviceID.ValueString()), nil, &secrets)
+		var ae *apiError
+		switch {
+		case errors.As(err, &ae) && ae.StatusCode == http.StatusForbidden:
+			// A token may be allowed to write secrets without being allowed to list them.
+			resp.Diagnostics.AddWarning("Secret not checked",
+				fmt.Sprintf("Could not list the secrets of service %q, so it is not known whether %q is still there: %s",
+					serviceID.ValueString(), name, err))
+			present = append(present, serviceID)
+		case err != nil:
+			resp.Diagnostics.AddError("Error reading secret",
+				fmt.Sprintf("Could not list the secrets of service %q: %s", serviceID.ValueString(), err))
+			return
+		default:
+			for _, s := range secrets {
+				if s.SecretName == name {
+					present = append(present, serviceID)
+					break
+				}
+			}
 		}
 	}
 
-	ref := fmt.Sprintf("{{secrets.%s}}", plan.SecretName.ValueString())
-	state := SecretResourceModel{
-		ServiceIds:  plan.ServiceIds,
-		SecretName:  plan.SecretName,
-		SecretValue: plan.SecretValue,
-		Ref:         types.StringValue(ref),
+	if len(present) == 0 && len(state.ServiceIds) > 0 {
+		resp.State.RemoveResource(ctx)
+		return
 	}
+	state.ServiceIds = present
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
 
-	diags = resp.State.Set(ctx, &state)
-	resp.Diagnostics.Append(diags...)
+// Update writes the secret to the planned services and then deletes it from the services
+// that are no longer listed.
+func (r *SecretResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state SecretResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	name := plan.SecretName.ValueString()
+	planned := plan.ServiceIds
+
+	var written []types.String
+	for _, serviceID := range planned {
+		if err := writeSecret(r.osaasContext, serviceID.ValueString(), name, plan.SecretValue.ValueString()); err != nil {
+			addWriteError(&resp.Diagnostics, serviceID.ValueString(), name, err)
+			// Which value each service holds is not known now. Without one in the state,
+			// the next apply writes it again whatever the configuration then says.
+			state.SecretValue = types.StringNull()
+			state.ServiceIds = append(state.ServiceIds, missingFrom(written, state.ServiceIds)...)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+			return
+		}
+		written = append(written, serviceID)
+	}
+
+	// A service whose delete fails stays in the state, so that the next apply tries again.
+	for _, serviceID := range missingFrom(state.ServiceIds, planned) {
+		if !removeSecret(r.osaasContext, serviceID.ValueString(), name, &resp.Diagnostics) {
+			plan.ServiceIds = append(plan.ServiceIds, serviceID)
+		}
+	}
+
+	plan.Ref = types.StringValue(secretRef(name))
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// Read refreshes the Terraform state with the latest data.
-func (r *SecretResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-}
-
-// Update updates the resource and sets the updated Terraform state on success.
-func (r *SecretResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+// missingFrom returns the ids in a that are not in b.
+func missingFrom(a, b []types.String) []types.String {
+	var out []types.String
+	for _, id := range a {
+		if !slices.Contains(b, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // Delete deletes the resource and removes the Terraform state on success.
 func (r *SecretResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var plan SecretResourceModel
-	diags := req.State.Get(ctx, &plan)
-	resp.Diagnostics.Append(diags...)
-
+	var state SecretResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	for _, serviceId := range plan.ServiceIds {
-		err := osaasclient.DeleteServiceSecret(r.osaasContext, serviceId.ValueString(), plan.SecretName.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError(
-				"Error deleting secret",
-				fmt.Sprintf("Could not delete secret, unexpected error: %s", err.Error()),
-			)
-			return
-		}
-	}
-
-	ref := fmt.Sprintf("{{secrets.%s}}", plan.SecretName.ValueString())
-	state := SecretResourceModel{
-		ServiceIds:  plan.ServiceIds,
-		SecretName:  plan.SecretName,
-		SecretValue: plan.SecretValue,
-		Ref:         types.StringValue(ref),
-	}
-
-	diags = resp.State.Set(ctx, &state)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
+	// Every service is tried, so that as few as possible keep the secret.
+	for _, serviceID := range state.ServiceIds {
+		removeSecret(r.osaasContext, serviceID.ValueString(), state.SecretName.ValueString(), &resp.Diagnostics)
 	}
 }

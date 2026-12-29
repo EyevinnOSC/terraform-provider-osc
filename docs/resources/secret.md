@@ -3,12 +3,12 @@
 page_title: "osc_secret Resource - osc"
 subcategory: ""
 description: |-
-  Create Secrets in one or several Services
+  Create Secrets in one or several Services. A change of secret_value or service_ids is made in place; running instances read the new value when they start.
 ---
 
 # osc_secret (Resource)
 
-Create Secrets in one or several Services
+Create Secrets in one or several Services. A change of secret_value or service_ids is made in place; running instances read the new value when they start.
 
 
 
@@ -18,8 +18,8 @@ Create Secrets in one or several Services
 ### Required
 
 - `secret_name` (String) Secret name. Changing this replaces the secret.
-- `secret_value` (String, Sensitive) Secret value. Changing this replaces the secret.
-- `service_ids` (List of String) Ids of the services the secret is created in. Changing this replaces the secret.
+- `secret_value` (String, Sensitive) Secret value. A change is written to the services in place. A change made outside Terraform is not detected, since OSC does not return secret values.
+- `service_ids` (List of String) Ids of the services the secret is created in. A service removed from the list has the secret deleted from it.
 
 ### Read-Only
 
