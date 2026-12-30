@@ -1,6 +1,6 @@
 # A trust requires the audience of the workspace that holds it (the workspace of the
-# token the provider uses), and the platform refuses any other value. The workflow has
-# to request the same audience.
+# OSC access token configured on the provider), and the platform refuses any other value.
+# Your GitHub Actions workflow has to request the same audience.
 variable "workspace_id" {
   type        = string
   description = "Id of the workspace that holds the trusts"
