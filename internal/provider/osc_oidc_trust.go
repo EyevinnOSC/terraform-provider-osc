@@ -97,8 +97,9 @@ func (r *OIDCTrustResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"audience": schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "The value the identity token must carry in `aud`, 1 to 512 characters, for example " +
-					"`https://app.osaas.io`. Immutable: changing it replaces the trust.",
+				MarkdownDescription: "The value the identity token must carry in `aud`. The platform accepts only the audience of " +
+					"the workspace that holds the trust, `https://app.osaas.io/workspaces/<workspaceId>`, the same in every " +
+					"environment. Immutable: changing it replaces the trust.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"subject": schema.StringAttribute{
