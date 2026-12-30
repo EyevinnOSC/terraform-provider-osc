@@ -19,6 +19,14 @@ Only an Owner or Admin of the workspace can create, change or delete a trust. Di
 ## Example Usage
 
 ```terraform
+# A trust requires the audience of the workspace that holds it (the workspace of the
+# token the provider uses), and the platform refuses any other value. The workflow has
+# to request the same audience.
+variable "workspace_id" {
+  type        = string
+  description = "Id of the workspace that holds the trusts"
+}
+
 # Let the main branch of a GitHub repository deploy to OSC from GitHub Actions without
 # a stored secret. The workflow exchanges its own OIDC identity token for a token that
 # lives at most an hour (needs `permissions: id-token: write` in the workflow).
@@ -26,7 +34,7 @@ resource "osc_oidc_trust" "encore_deploy_ci" {
   name        = "encore-deploy-ci"
   description = "CI deploy for encore-deploy"
   issuer      = "https://token.actions.githubusercontent.com"
-  audience    = "https://app.osaas.io"
+  audience    = "https://app.osaas.io/workspaces/${var.workspace_id}"
   subject     = "repo:AcmeCorp/encore-deploy:ref:refs/heads/main"
 
   # The policy of the tokens the trust mints. It is deny by default and may not grant
@@ -50,7 +58,7 @@ resource "osc_oidc_trust" "encore_deploy_production" {
   name            = "encore-deploy-production"
   description     = "Production deploys of encore-deploy"
   issuer          = "https://token.actions.githubusercontent.com"
-  audience        = "https://app.osaas.io"
+  audience        = "https://app.osaas.io/workspaces/${var.workspace_id}"
   subject         = "repo:AcmeCorp/encore-deploy:*"
   max_ttl_seconds = 900
 
@@ -75,7 +83,7 @@ resource "osc_oidc_trust" "paused" {
   name        = "paused-ci"
   description = "Paused while the pipeline is rebuilt"
   issuer      = "https://gitlab.com"
-  audience    = "https://app.osaas.io"
+  audience    = "https://app.osaas.io/workspaces/${var.workspace_id}"
   subject     = "project_path:acme/app:ref_type:branch:ref:main"
   status      = "disabled"
 
@@ -96,7 +104,7 @@ resource "osc_oidc_trust" "paused" {
 
 ### Required
 
-- `audience` (String) The value the identity token must carry in `aud`, 1 to 512 characters, for example `https://app.osaas.io`. Immutable: changing it replaces the trust.
+- `audience` (String) The value the identity token must carry in `aud`. The platform accepts only the audience of the workspace that holds the trust, `https://app.osaas.io/workspaces/<workspaceId>`, the same in every environment. Immutable: changing it replaces the trust.
 - `description` (String) What the trust is for, 1 to 500 characters, for example `CI deploy for release-dashboard`. The platform requires it. Changed in place.
 - `issuer` (String) Exact URL of the OIDC issuer, `https` only, with no query, fragment or user information, and a host name rather than an IP address, for example `https://token.actions.githubusercontent.com`. The platform stores it with a lower-case host and no trailing slash. Immutable: changing it replaces the trust.
 - `name` (String) Name of the trust, 1 to 100 characters, unique in the workspace. Changed in place.
